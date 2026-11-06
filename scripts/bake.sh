@@ -22,9 +22,8 @@
 #   - language packs are baked the same way (download, unzip, inject) since
 #     they also live under the webroot, not in a git-tracked path;
 #   - site settings are baked directly into the install snapshot's SQLite
-#     file, proven end-to-end in dev-docs/oer-platform/discoveries/
-#     2026-07-31-baking-settings-into-the-install-snapshot.md — see that
-#     section below for the mechanism and its cache-fingerprint hazard.
+#     file — see the "Site settings" section below for the mechanism and
+#     its cache-fingerprint hazard.
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 source "$SCRIPT_DIR/common.sh"
@@ -250,9 +249,7 @@ for SPEC in $PLUGIN_SPECS; do
 done
 
 # --- Site settings ----------------------------------------------------------
-# Three sources, one set of install.sq3 rows (SANDBOX-CONFIG-DESIGN.md
-# "Settings baking" / Task 1's decision — proven end-to-end in
-# dev-docs/oer-platform/discoveries/2026-07-31-baking-settings-into-the-install-snapshot.md):
+# Three sources, one set of install.sq3 rows:
 #   SITE_SETTING_<name>=<value>  -> a core mdl_config row
 #   SITE_FILTER_<name>=on|off    -> the filter's mdl_filter_active row at
 #                                    system context (filter state goes

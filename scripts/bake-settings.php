@@ -26,9 +26,7 @@
 //
 // Table prefix is hardcoded 'mdl_': generate-install-snapshot.sh hardcodes
 // $CFG->prefix = 'mdl_' in the temporary config.php it writes for the CLI
-// installer, and the spike in dev-docs/oer-platform/discoveries/
-// 2026-07-31-baking-settings-into-the-install-snapshot.md confirmed it
-// directly against a real snapshot's sqlite_master.
+// installer, and a real snapshot's sqlite_master confirmed it.
 //
 // Usage: bake-settings.php <install.sq3 path>  (instructions on stdin)
 declare(strict_types=1);

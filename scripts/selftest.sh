@@ -89,8 +89,8 @@ write_fake_sentry_config() {
 # the fixture carries that function verbatim as the anchor. Added 2026-10-07:
 # the patch itself landed on 2026-09-17 without a fixture, which left this whole
 # patch section failing — the patcher aborted on the missing file, so every
-# effect assertion below it failed too. Exactly the failure mode the selftest
-# rule in dev-docs/oer-sandbox/README.md exists to prevent.
+# effect assertion below it failed too. A patch and its fixture belong in the
+# same change, and this selftest runs before any commit touching scripts/.
 write_fake_php_worker() {
   cat >"$FAKE/php-worker.js" <<'JS'
 function serializeResponse(response) {

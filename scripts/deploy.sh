@@ -2,7 +2,6 @@
 # Deploys the built Moodle Playground static tree to DEPLOY_TARGET, which
 # nginx serves at TRY_LOCATION (see nginx-try-conf.sh). rsync only, never
 # symlink. Paths are environment-overridable — see scripts/common.sh.
-# See dev-docs/oer-platform/DESIGN.md §4 and SANDBOX-UPGRADES.md.
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 source "$SCRIPT_DIR/common.sh"

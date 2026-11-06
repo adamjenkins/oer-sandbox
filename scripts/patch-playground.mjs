@@ -188,8 +188,6 @@ function serializeResponse(response) {
     // that is where every other Moodle-source fix in this project lives. It is
     // a candidate to send upstream (moodle-playground): nothing about it is
     // specific to the OER deployment - any playground serving H5P is affected.
-    // An upstream-flavoured copy of the hunk, and the PR notes for it, are in
-    // dev-docs/oer-sandbox/UPSTREAM-h5p-srcdoc-2026-08-21.md.
     //
     // WHEN UPSTREAM MERGES IT: the anchor below still matches, so this edit
     // would insert a SECOND copy of the hunk; the h5p.js replacement inside it

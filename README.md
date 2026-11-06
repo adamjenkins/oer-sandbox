@@ -2,10 +2,9 @@
 
 Deployment kit for the OER Exchange platform's "Try it" sandbox — a
 same-origin static deployment of [Moodle Playground](https://github.com/ateeducacion/moodle-playground)
-(in-browser Moodle via PHP-WASM). No server-side trial execution, no
-Podman fleet — see `dev-docs/oer-platform/DESIGN.md` §4 and
-`SANDBOX-COMPARISON.md`/`SANDBOX-UPGRADES.md` for the full design and
-rationale.
+(in-browser Moodle via PHP-WASM). A trial runs entirely in the visitor's
+browser: nothing is executed on the server, and there are no containers
+to run.
 
 This repo does **not** vendor the playground source. `scripts/install.sh`
 clones Moodle Playground itself at a pinned commit and builds it; nothing
@@ -81,9 +80,7 @@ overrides the default), `scripts/bake.sh` runs before that branch's
   plugins" above.
 - `SITE_SETTING_<name>`, `SITE_FILTER_<name>` and `TRIAL_DEFAULT_LANG` are
   baked directly into that branch's install snapshot (`install.sq3`) before
-  the bundle is packed, proven end-to-end in
-  `dev-docs/oer-platform/discoveries/2026-07-31-baking-settings-into-the-install-snapshot.md`:
-  `bake.sh` generates the snapshot itself, edits the relevant `mdl_config` /
+  the bundle is packed: `bake.sh` generates the snapshot itself, edits the relevant `mdl_config` /
   `mdl_filter_active` rows directly with PDO/SQLite, computes the exact same
   cache fingerprint `build-moodle-bundle.sh` will compute for that same
   commit, and places the edited snapshot at that fingerprint's cache path —
@@ -357,9 +354,6 @@ default server's, and `nginx -t` accepts it there without complaint. Set it in
 `nginx.conf` at `http {}` level instead: `large_client_header_buffers 4 16k;`.
 The generated block says all of this inline too.
 
-Background, measurements and the durable code-side fix:
-`dev-docs/oer-platform/NGINX-SANDBOX-LAUNCH.txt`.
-
 ## Status (2026-07-19; scripts reworked 2026-07-31; `--config` added 2026-07-31; pin bumped 2026-09-17)
 
 **2026-09-17, pin bump to `78d8955` + a fifth patch**: full
@@ -385,9 +379,8 @@ measured inside a booted trial:
 | `78d8955`, upstream fix only | **no reply at all** — still open when the 30 s probe budget expired, and its 504 safety net is disarmed because the throw lands after `clearTimeout` |
 | `78d8955` + fifth patch | **304**, 0 bytes, 1.2 s — correct. Control in the same run: a plain (unconditional) GET of the same URL still returns 200 with 2910 bytes |
 
-Two things found while bumping, both written up in
-`dev-docs/oer-platform/oer-sandbox/discoveries/`: npm's **upgrade** path inside
-`/vagrant` (shared folder) half-finishes and leaves package directories
+Two things found while bumping: npm's **upgrade** path inside a VirtualBox
+shared folder half-finishes and leaves package directories
 empty, which kills the worker esbuild with `Could not resolve
 "./jspi/php_8_1.js"` — delete `node_modules` (the `rm -rf` itself needs a
 retry) and re-run; and — the one to remember when deploying — **a visitor
@@ -436,8 +429,7 @@ real cache **hit**, not a silent regeneration), and, with the deploy step
 included, `assets/oer-bundle-stamp.json` present at the deploy target
 carrying the same stamp as the config file. A deliberately corrupted
 `PLUGIN_SHA256_*` was confirmed to abort the build rather than injecting an
-unverified plugin. See `scripts/bake.sh`, `scripts/bake-settings.php`, and
-`dev-docs/oer-platform/discoveries/2026-07-31-baking-settings-into-the-install-snapshot.md`.
+unverified plugin. See `scripts/bake.sh` and `scripts/bake-settings.php`.
 
 **2026-07-31, rework**: the scripts were made machine-portable (self-cloning
 install, parameterized paths, generated nginx config, idempotent
@@ -468,8 +460,8 @@ Deployed and verified end-to-end, including the actual in-browser WASM boot:
   8.3 + Moodle 5.2.x" in under 10 seconds, already logged in with the
   shared resource restored. An earlier session on the same day did hit a
   `net::ERR_ABORTED` manifest-fetch failure described in prior revisions of
-  this file as unexplained flakiness. **Correction (HARNESS.md §2c/§6): it
-  is understood now** — this box's self-signed certificate blocks the
+  this file as unexplained flakiness. **Correction: it
+  is understood now** — the test server's self-signed certificate blocks the
   Service Worker's own script fetch, and Playwright's `ignore_https_errors`
   does not cover Service Worker script loads. Launch headless Chromium with
   `--ignore-certificate-errors` (not just an ignore-cert *context* option)
@@ -486,9 +478,7 @@ Deployed and verified end-to-end, including the actual in-browser WASM boot:
   Moodle's own `upgrade_noncore()` running inside the booted WASM PHP
   instance is the fragile step, not anything in this repo or in the
   plugin itself (`mod_quizquest` installs cleanly via the normal
-  `admin/cli/upgrade.php` path on two real, non-WASM MariaDB sites this
-  same session). Full trace in
-  `dev-docs/oer-platform/discoveries/2026-07-19-sandbox-thirdparty-plugin-db-install-limitation.md`.
+  `admin/cli/upgrade.php` path on two real, non-WASM MariaDB sites).
 
   **The real fix**: `scripts/build-bundle-with-plugins.sh` injects a
   plugin's source into the Moodle checkout *before* the bundle's baseline

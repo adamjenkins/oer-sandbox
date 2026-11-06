@@ -69,8 +69,7 @@ done
 
 if [ -n "$OER_CONFIG_FILE" ]; then
   echo "== Loading sandbox config: $OER_CONFIG_FILE =="
-  # BUNDLES is one of the config file's whitelisted keys
-  # (SANDBOX-CONFIG-DESIGN.md "Two calls made at design time" — it stays in
+  # BUNDLES is one of the config file's whitelisted keys: it stays in
   # the config file so "download this file, run the script, get that
   # sandbox" is literally true). oer_load_config only assigns the keys the
   # file actually lines contain, so common.sh's own BUNDLES default (or an
