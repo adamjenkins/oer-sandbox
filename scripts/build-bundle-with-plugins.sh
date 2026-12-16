@@ -28,7 +28,10 @@
 #   BRANCH=MOODLE_502_STABLE ./build-bundle-with-plugins.sh mod:quizquest:/path/to/moodle-mod_quizquest
 #
 # Each argument is type:name:source-dir. Add more arguments to bake in
-# multiple plugins for the same branch/build. The playground checkout is
+# multiple plugins for the same branch/build. A sub-plugin of a non-core parent
+# (vrroomruntime:companion:/path/to/moodle-vrroomruntime_companion) needs that
+# parent named in the same run: its type is read from the parent's
+# db/subplugins.json. The playground checkout is
 # PLAYGROUND_DIR (see scripts/common.sh) — run install.sh first if it does
 # not exist yet.
 set -euo pipefail
@@ -58,6 +61,19 @@ else
   WEBROOT="$MOODLE_DIR"
 fi
 
+# Every spec is validated and resolved to its webroot-relative directory before
+# anything is written. A core type comes from Moodle's own map, shared with
+# bake.sh (scripts/common.sh). A sub-plugin type of a non-core parent
+# (vrroomruntime, mod_vrroom's) is in no fixed map, so it is looked up in the
+# db/subplugins.json of the plugin sources named in this same run: pass the
+# parent alongside its sub-plugins.
+SOURCES=()
+for SPEC in "$@"; do
+  SOURCES+=("$(printf '%s' "$SPEC" | cut -d: -f3-)")
+done
+
+WANTED=()
+PLAN=""
 for SPEC in "$@"; do
   PLUGIN_TYPE=$(printf '%s' "$SPEC" | cut -d: -f1)
   PLUGIN_NAME=$(printf '%s' "$SPEC" | cut -d: -f2)
@@ -72,22 +88,37 @@ for SPEC in "$@"; do
     exit 1
   fi
 
-  # Moodle's full plugin-type-to-directory map, shared with bake.sh
-  # (scripts/common.sh) — see the note there on why the short mod/block/local
-  # list stopped being safe once dependencies became automatic.
-  TYPE_DIR="$(oer_plugin_type_dir "$PLUGIN_TYPE")" || exit 1
+  if ! TYPE_DIR="$(oer_plugin_type_dir "$PLUGIN_TYPE" 2>/dev/null)"; then
+    if ! TYPE_DIR="$(oer_subplugin_type_dir "$PLUGIN_TYPE" "${SOURCES[@]}")"; then
+      echo "ERROR: unknown plugin type '$PLUGIN_TYPE' in '$SPEC': not a core type, and" >&2
+      echo "       no db/subplugins.json among the plugins named in this run declares it." >&2
+      echo "       Name its parent plugin in the same run." >&2
+      exit 1
+    fi
+  fi
+  WANTED+=("$TYPE_DIR/$PLUGIN_NAME")
+  PLAN="$PLAN$TYPE_DIR/$PLUGIN_NAME"$'\t'"$PLUGIN_TYPE"$'\t'"$PLUGIN_NAME"$'\t'"$PLUGIN_SRC"$'\n'
+done
 
-  # Same reasoning as bake.sh: the source tree is a cache, and the rm -rf below
-  # only clears the directory about to be written, so a plugin injected under
-  # the wrong name by an earlier run would survive and fail every later build.
+# Shallowest first: injecting a parent replaces its whole directory, so it must
+# come before the sub-plugins that live inside it, whatever order they were
+# given in. Read on fd 3 so nothing in the body can eat the list.
+while IFS=$'\t' read -r -u 3 PLUGIN_DIR PLUGIN_TYPE PLUGIN_NAME PLUGIN_SRC; do
+  [ -n "$PLUGIN_DIR" ] || continue
+  TYPE_DIR="${PLUGIN_DIR%/*}"
+
+  # Same reasoning as bake.sh: the source tree is a cache, and injection only
+  # replaces the directory about to be written, so a plugin injected under the
+  # wrong name by an earlier run would survive and fail every later build.
   oer_sweep_misplaced_plugins "$WEBROOT/$TYPE_DIR" "$PLUGIN_TYPE"
 
-  TARGET_DIR="$WEBROOT/$TYPE_DIR/$PLUGIN_NAME"
+  TARGET_DIR="$WEBROOT/$PLUGIN_DIR"
   echo "== Injecting $PLUGIN_TYPE $PLUGIN_NAME: $PLUGIN_SRC -> $TARGET_DIR ==" >&2
-  rm -rf "$TARGET_DIR"
-  mkdir -p "$TARGET_DIR"
-  rsync -a --exclude=.git "$PLUGIN_SRC/" "$TARGET_DIR/"
-done
+  # Sub-plugins named in this run that live inside this one are kept when it
+  # is replaced (they are written after it anyway, being deeper).
+  mapfile -t NESTED < <(oer_nested_paths "$PLUGIN_DIR" "${WANTED[@]}")
+  oer_inject_plugin "$PLUGIN_SRC" "$TARGET_DIR" "${NESTED[@]}"
+done 3< <(printf '%s' "$PLAN" | oer_sort_by_depth)
 
 echo "== Clearing the snapshot cache for $BRANCH ==" >&2
 # The build's own snapshot-fingerprint (Moodle source commit + build-script

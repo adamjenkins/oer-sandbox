@@ -560,6 +560,138 @@ mkdir -p "$SRC/oer-baked-lang/de"
 COUNT=$( source "$SCRIPT_DIR/common.sh"; oer_sweep_unconfigured_langpacks "$SRC" "ja" 2>/dev/null )
 check "langpack sweep reports how many it removed" "1" "$COUNT"
 
+# --- sub-plugins (bake.sh, build-bundle-with-plugins.sh) ----------------------
+# mod_vrroom has sub-plugins of its own types (vrroomenv, vrroomruntime, ...,
+# declared in its db/subplugins.json), some shipped as separate repos and some
+# bundled inside mod_vrroom's own ZIP. Neither script could place a separate one:
+# a type reached a directory only through oer_plugin_type_dir(), so
+# "vrroomruntime:companion" aborted the bake with "unknown Moodle plugin type"
+# (owner report, 2026-12-16). The Exchange now sends the directory itself as
+# PLUGIN_DIR_<type>_<name>_<branch>. These run the real scripts end to end
+# against a fake playground whose fetch-moodle-source.sh prints a fake 5.3-style
+# checkout (public/ webroot, one tracked core plugin), with file:// ZIPs.
+SUBTMP="$TMP/subplugins"
+FAKEPG="$SUBTMP/playground"
+M53="$SUBTMP/moodle53"
+mkdir -p "$FAKEPG/.git" "$FAKEPG/scripts" "$M53/public/mod/quiz"
+printf '#!/bin/bash\necho %q\n' "$M53" >"$FAKEPG/scripts/fetch-moodle-source.sh"
+printf '#!/bin/bash\nexit 0\n' >"$FAKEPG/scripts/build-moodle-bundle.sh"
+chmod +x "$FAKEPG/scripts/"*.sh
+write_version_php "$M53/public/mod/quiz" "mod_quiz"
+git -C "$M53" init -q
+git -C "$M53" add -A
+git -C "$M53" -c user.name=t -c user.email=t@example.invalid commit -qm "core"
+
+# Plugin sources, laid out as their repos are.
+PSRC="$SUBTMP/src"
+write_version_php "$PSRC/vrroom" "mod_vrroom"
+mkdir -p "$PSRC/vrroom/db"
+cat >"$PSRC/vrroom/db/subplugins.json" <<'JSON'
+{
+    "subplugintypes": {"vrroomenv": "environment", "vrroomruntime": "runtime"},
+    "plugintypes": {"vrroomenv": "mod/vrroom/environment", "vrroomruntime": "mod/vrroom/runtime"}
+}
+JSON
+write_version_php "$PSRC/vrroom/runtime/builtin" "vrroomruntime_builtin"
+write_version_php "$PSRC/vrroom/template/blank" "vrroomtemplate_blank"
+write_version_php "$PSRC/vrroom/sim/particles" "vrroomsim_particles"
+write_version_php "$PSRC/rooms" "vrroomenv_rooms"
+write_version_php "$PSRC/companion" "vrroomruntime_companion"
+
+# ZIPs with a single top-level directory, as the Exchange serves them.
+declare -A ZIPSHA
+for p in vrroom rooms companion; do
+  (cd "$PSRC" && zip -qr "$SUBTMP/$p.zip" "$p")
+  ZIPSHA[$p]=$(sha256sum "$SUBTMP/$p.zip" | cut -d' ' -f1)
+done
+
+# Runs bake.sh for 5.3 with the given specs and extra VAR=value settings,
+# exported the way oer_load_config exports them.
+run_bake() {
+  local specs="$1"
+  shift
+  ( export PLAYGROUND_DIR="$FAKEPG"
+    export BAKE_PLUGINS_5_3="$specs"
+    export PLUGIN_ZIP_mod_vrroom_5_3="file://$SUBTMP/vrroom.zip" PLUGIN_SHA256_mod_vrroom_5_3="${ZIPSHA[vrroom]}"
+    export PLUGIN_ZIP_vrroomenv_rooms_5_3="file://$SUBTMP/rooms.zip" PLUGIN_SHA256_vrroomenv_rooms_5_3="${ZIPSHA[rooms]}"
+    export PLUGIN_ZIP_vrroomruntime_companion_5_3="file://$SUBTMP/companion.zip"
+    export PLUGIN_SHA256_vrroomruntime_companion_5_3="${ZIPSHA[companion]}"
+    for kv in "$@"; do export "${kv?}"; done
+    "$SCRIPT_DIR/bake.sh" MOODLE_503_STABLE )
+}
+VR="$M53/public/mod/vrroom"
+
+# Sub-plugins listed BEFORE their parent: injecting the parent afterwards
+# (rm -rf of mod/vrroom) would delete them, so the bake must order by depth
+# itself. mod:vrroom carries no PLUGIN_DIR_, as from an older Exchange: the
+# type map must still place it.
+run_bake "vrroomruntime:companion vrroomenv:rooms mod:vrroom" \
+  PLUGIN_DIR_vrroomruntime_companion_5_3=mod/vrroom/runtime/companion \
+  PLUGIN_DIR_vrroomenv_rooms_5_3=mod/vrroom/environment/rooms >"$TMP/out" 2>&1
+RC=$?
+check "bake places sub-plugins from PLUGIN_DIR_" "0" "$RC"
+[ "$RC" -eq 0 ] || sed 's/^/     | /' "$TMP/out" >&2
+for f in version.php runtime/companion/version.php environment/rooms/version.php \
+  runtime/builtin/version.php template/blank/version.php sim/particles/version.php; do
+  [ -f "$VR/$f" ] \
+    && echo "ok   - after bake: mod/vrroom/$f" \
+    || { echo "FAIL - after bake: mod/vrroom/$f is missing" >&2; FAILED=1; }
+done
+
+# A de-configured sub-plugin goes; the configured one and the parent's own
+# bundled sub-plugins stay.
+run_bake "mod:vrroom vrroomenv:rooms" \
+  PLUGIN_DIR_vrroomenv_rooms_5_3=mod/vrroom/environment/rooms >"$TMP/out" 2>&1
+check "re-bake without the companion succeeds" "0" "$?"
+[ ! -d "$VR/runtime/companion" ] \
+  && echo "ok   - de-configured sub-plugin is removed" \
+  || { echo "FAIL - runtime/companion survived a bake that no longer names it" >&2; FAILED=1; }
+for f in environment/rooms/version.php runtime/builtin/version.php sim/particles/version.php; do
+  [ -f "$VR/$f" ] \
+    && echo "ok   - after re-bake: mod/vrroom/$f" \
+    || { echo "FAIL - after re-bake: mod/vrroom/$f is missing" >&2; FAILED=1; }
+done
+
+# A directory from the config is a path the script writes to and rm -rf's:
+# anything but lowercase segments ending in the plugin's own name is refused.
+for bad in ../../evil/companion /tmp/companion mod/vrroom/runtime/other \
+  mod/vrroom/Runtime/companion mod//companion; do
+  run_bake "vrroomruntime:companion mod:vrroom" \
+    "PLUGIN_DIR_vrroomruntime_companion_5_3=$bad" >"$TMP/out" 2>&1
+  RC=$?
+  if [ "$RC" -ne 0 ] && grep -q "PLUGIN_DIR_" "$TMP/out"; then
+    echo "ok   - PLUGIN_DIR_ '$bad' is refused"
+  else
+    echo "FAIL - PLUGIN_DIR_ '$bad' was not refused (exit $RC)" >&2
+    FAILED=1
+  fi
+done
+[ ! -e "$SUBTMP/evil" ] \
+  && echo "ok   - nothing was written outside the webroot" \
+  || { echo "FAIL - a refused PLUGIN_DIR_ wrote outside the webroot" >&2; FAILED=1; }
+
+# The config loader must accept the key the Exchange now emits.
+printf 'PLUGIN_DIR_vrroomenv_rooms_5.3=mod/vrroom/environment/rooms\n' >"$TMP/dir.conf"
+( source "$SCRIPT_DIR/common.sh"
+  oer_load_config "$TMP/dir.conf" && echo "$PLUGIN_DIR_vrroomenv_rooms_5_3"
+) >"$TMP/out" 2>&1
+check "config loader accepts PLUGIN_DIR_" "mod/vrroom/environment/rooms" "$(cat "$TMP/out")"
+
+# build-bundle-with-plugins.sh takes source dirs, not a config: it finds a
+# sub-plugin type in the db/subplugins.json of a parent named in the same run.
+rm -rf "$VR"
+( export PLAYGROUND_DIR="$FAKEPG"
+  BRANCH=MOODLE_503_STABLE "$SCRIPT_DIR/build-bundle-with-plugins.sh" \
+    "vrroomruntime:companion:$PSRC/companion" "mod:vrroom:$PSRC/vrroom" ) >"$TMP/out" 2>&1
+RC=$?
+check "build-bundle-with-plugins places a sub-plugin" "0" "$RC"
+[ "$RC" -eq 0 ] || sed 's/^/     | /' "$TMP/out" >&2
+for f in runtime/companion/version.php runtime/builtin/version.php; do
+  [ -f "$VR/$f" ] \
+    && echo "ok   - build-bundle-with-plugins: mod/vrroom/$f" \
+    || { echo "FAIL - build-bundle-with-plugins: mod/vrroom/$f is missing" >&2; FAILED=1; }
+done
+
 # --- bake-settings.php -------------------------------------------------------
 # What it writes into the snapshot has to be a state Moodle actually uses.
 # Core defines exactly three (lib/filterlib.php): TEXTFILTER_ON = 1,

@@ -130,25 +130,21 @@ done
 PLUGIN_SPECS_VAR="$(oer_varname "BAKE_PLUGINS_${BUNDLE_BRANCH}")"
 PLUGIN_SPECS="${!PLUGIN_SPECS_VAR:-}"
 
-# What this configuration wants, as webroot-relative paths, so the sweep can
-# tell an injected plugin that is still wanted from one that is not. A spec
-# that is malformed or of an unknown type is skipped here and left to fail
-# with a proper message in the injection loop below — this pre-pass must not
-# become a second, differently-worded validator. An empty PLUGIN_SPECS is not a
-# special case: it means every injected plugin should now be gone.
+# Where each plugin goes, resolved and validated for every spec BEFORE the sweep
+# and before anything is downloaded, so a bad config fails with nothing deleted
+# or half-written. A plugin's directory is its PLUGIN_DIR_<suffix> when the
+# config carries one: the Exchange sends it for every baked plugin, and it is the
+# only way to place a sub-plugin of a non-core parent (vrroomruntime:companion
+# -> mod/vrroom/runtime/companion, from mod_vrroom's db/subplugins.json), whose
+# type no fixed map can know. Without one (an Exchange older than PLUGIN_DIR_),
+# Moodle's core type map places it exactly as before.
+#
+# KEEP_PATHS is what the sweep must leave alone; PLAN is the injection list,
+# sorted by depth below because injecting a parent replaces its whole directory:
+# a sub-plugin written before its parent would be deleted by it. The Exchange
+# lists parents first too, but the order is enforced here, not trusted.
 KEEP_PATHS=""
-for SPEC in $PLUGIN_SPECS; do
-  KEEP_TYPE="${SPEC%%:*}"
-  KEEP_NAME="${SPEC#*:}"
-  if [ -z "$KEEP_TYPE" ] || [ -z "$KEEP_NAME" ] || [ "$KEEP_TYPE" = "$SPEC" ]; then
-    continue
-  fi
-  KEEP_DIR="$(oer_plugin_type_dir "$KEEP_TYPE" 2>/dev/null)" || continue
-  KEEP_PATHS="$KEEP_PATHS $KEEP_DIR/$KEEP_NAME"
-done
-# shellcheck disable=SC2086
-SWEPT_PLUGINS="$(oer_sweep_unconfigured_plugins "$MOODLE_DIR" "$WEBROOT" $KEEP_PATHS)"
-
+PLAN=""
 for SPEC in $PLUGIN_SPECS; do
   PLUGIN_TYPE="${SPEC%%:*}"
   PLUGIN_NAME="${SPEC#*:}"
@@ -156,7 +152,41 @@ for SPEC in $PLUGIN_SPECS; do
     echo "ERROR: invalid plugin spec '$SPEC' in $PLUGIN_SPECS_VAR - expected type:name" >&2
     exit 1
   fi
+  SUFFIX="${PLUGIN_TYPE}_${PLUGIN_NAME}_${BUNDLE_BRANCH}"
+  DIRVAR="$(oer_varname "PLUGIN_DIR_${SUFFIX}")"
+  PLUGIN_DIR="${!DIRVAR:-}"
+  if [ -n "$PLUGIN_DIR" ]; then
+    if ! oer_check_plugin_dir "$PLUGIN_DIR" "$PLUGIN_NAME"; then
+      echo "ERROR: $DIRVAR for $SPEC is refused (see above) - fix the config" >&2
+      exit 1
+    fi
+  else
+    # Moodle's full core plugin-type-to-directory map, shared with
+    # build-bundle-with-plugins.sh (scripts/common.sh). It has to be the full
+    # map: the Exchange allowlists a plugin's dependencies automatically, so a
+    # bake can be handed a qtype, filter or tool nobody typed in by hand.
+    TYPE_DIR="$(oer_plugin_type_dir "$PLUGIN_TYPE")" || {
+      echo "       ($SPEC has no $DIRVAR in the config; a sub-plugin of a non-core" >&2
+      echo "       parent needs one - download the config again from a current Exchange)" >&2
+      exit 1
+    }
+    PLUGIN_DIR="$TYPE_DIR/$PLUGIN_NAME"
+  fi
+  KEEP_PATHS="$KEEP_PATHS $PLUGIN_DIR"
+  PLAN="$PLAN$PLUGIN_DIR"$'\t'"$PLUGIN_TYPE"$'\t'"$PLUGIN_NAME"$'\n'
+done
+# The sweep keeps the wanted paths. An injected parent is one untracked
+# directory to git, so the sub-plugins inside it (bundled in its own ZIP, or
+# injected separately) are never candidates on their own: they stay with their
+# parent, and a de-configured one is removed when the parent is re-injected.
+# shellcheck disable=SC2086
+SWEPT_PLUGINS="$(oer_sweep_unconfigured_plugins "$MOODLE_DIR" "$WEBROOT" $KEEP_PATHS)"
 
+# Read on fd 3, not stdin: the loop body runs curl and unzip, and unzip reads
+# stdin when it wants to ask something.
+while IFS=$'\t' read -r -u 3 PLUGIN_DIR PLUGIN_TYPE PLUGIN_NAME; do
+  [ -n "$PLUGIN_DIR" ] || continue
+  SPEC="$PLUGIN_TYPE:$PLUGIN_NAME"
   SUFFIX="${PLUGIN_TYPE}_${PLUGIN_NAME}_${BUNDLE_BRANCH}"
   ZIPVAR="$(oer_varname "PLUGIN_ZIP_${SUFFIX}")"
   SHAVAR="$(oer_varname "PLUGIN_SHA256_${SUFFIX}")"
@@ -166,13 +196,7 @@ for SPEC in $PLUGIN_SPECS; do
     echo "ERROR: $PLUGIN_SPECS_VAR names $SPEC but $ZIPVAR / $SHAVAR is missing from the config" >&2
     exit 1
   fi
-
-  # Moodle's full plugin-type-to-directory map, shared with
-  # build-bundle-with-plugins.sh (scripts/common.sh). It has to be the full
-  # map, not the three types this platform started with: the Exchange now
-  # allowlists a plugin's dependencies automatically, so a bake can be handed
-  # a qtype, filter or tool that nobody typed in by hand.
-  TYPE_DIR="$(oer_plugin_type_dir "$PLUGIN_TYPE")" || exit 1
+  TYPE_DIR="${PLUGIN_DIR%/*}"
 
   echo "== Downloading plugin $PLUGIN_TYPE:$PLUGIN_NAME from $PLUGIN_URL ==" >&2
   PLUGIN_ZIP="$TMPDL/plugin-$PLUGIN_TYPE-$PLUGIN_NAME.zip"
@@ -241,12 +265,12 @@ for SPEC in $PLUGIN_SPECS; do
   # every later build — including builds whose config has since been fixed.
   oer_sweep_misplaced_plugins "$WEBROOT/$TYPE_DIR" "$PLUGIN_TYPE"
 
-  TARGET_DIR="$WEBROOT/$TYPE_DIR/$PLUGIN_NAME"
+  TARGET_DIR="$WEBROOT/$PLUGIN_DIR"
   echo "== Injecting $PLUGIN_TYPE $PLUGIN_NAME -> $TARGET_DIR ==" >&2
-  rm -rf "$TARGET_DIR"
-  mkdir -p "$TARGET_DIR"
-  rsync -a --exclude=.git "$PLUGIN_SRC/" "$TARGET_DIR/"
-done
+  # shellcheck disable=SC2086
+  mapfile -t NESTED < <(oer_nested_paths "$PLUGIN_DIR" $KEEP_PATHS)
+  oer_inject_plugin "$PLUGIN_SRC" "$TARGET_DIR" "${NESTED[@]}"
+done 3< <(printf '%s' "$PLAN" | oer_sort_by_depth)
 
 # --- Site settings ----------------------------------------------------------
 # Three sources, one set of install.sq3 rows:

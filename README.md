@@ -77,7 +77,14 @@ overrides the default), `scripts/bake.sh` runs before that branch's
   and the build aborts on a mismatch) are downloaded and injected into that
   branch's Moodle source checkout, at `oer-baked-lang/<code>/` and
   `<typedir>/<name>/` respectively — see "Baking language packs and
-  plugins" above.
+  plugins" above. A plugin's `PLUGIN_DIR_<type>_<name>_<branch>`, when the
+  config has one, is its webroot-relative directory and overrides the core
+  type map: it is how a sub-plugin of a non-core parent is placed
+  (`vrroomruntime:companion` -> `mod/vrroom/runtime/companion`). It must be
+  lowercase `[a-z0-9_]` segments ending in `/<name>`, or the bake refuses it.
+  Plugins are injected shallowest first, so a parent never deletes a
+  sub-plugin injected before it, and re-injecting a parent keeps the
+  sub-plugin directories the config also names.
 - `SITE_SETTING_<name>`, `SITE_FILTER_<name>` and `TRIAL_DEFAULT_LANG` are
   baked directly into that branch's install snapshot (`install.sq3`) before
   the bundle is packed: `bake.sh` generates the snapshot itself, edits the relevant `mdl_config` /

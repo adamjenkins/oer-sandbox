@@ -91,7 +91,7 @@ oer_load_config() {
     value="${line#*=}"
 
     case "$key" in
-      SITE_SETTING_*|SITE_FILTER_*|BAKE_PLUGINS_*|PLUGIN_ZIP_*|PLUGIN_SHA256_*)
+      SITE_SETTING_*|SITE_FILTER_*|BAKE_PLUGINS_*|PLUGIN_ZIP_*|PLUGIN_SHA256_*|PLUGIN_DIR_*)
         ;;
       *)
         if ! printf '%s' " $OER_CONFIG_KEYS " | grep -q " $key "; then
@@ -198,6 +198,97 @@ oer_plugin_type_dir() {
       return 1
       ;;
   esac
+}
+
+# Checks a webroot-relative plugin directory taken from outside the script (a
+# config's PLUGIN_DIR_<type>_<name>_<branch>) before anything is written to it or
+# rm -rf'd: lowercase [a-z0-9_] segments joined by single slashes, at least two
+# of them, the last being the plugin's own name. That rules out "..", absolute
+# paths, empty segments and a directory named after some other plugin. Prints
+# the reason on stderr and returns non-zero when it does not hold.
+oer_check_plugin_dir() {
+  local dir="$1" name="$2"
+  if ! [[ "$dir" =~ ^[a-z0-9_]+(/[a-z0-9_]+)+$ ]]; then
+    echo "'$dir' is not a webroot-relative path of [a-z0-9_] segments (e.g. mod/vrroom/runtime/$name)" >&2
+    return 1
+  fi
+  if [ "${dir##*/}" != "$name" ]; then
+    echo "'$dir' does not end in /$name" >&2
+    return 1
+  fi
+}
+
+# Maps a sub-plugin type to its webroot-relative directory by reading the
+# "plugintypes" map in the db/subplugins.json of the plugin source directories
+# given after the type (the parents being injected in the same run). Prints the
+# directory, or nothing and returns non-zero when none of them declares the type.
+#
+# oer_plugin_type_dir() only knows core's types; a sub-plugin type belongs to a
+# third-party parent (vrroomruntime is mod_vrroom's), so only that parent can say
+# where it goes. JSON is parsed with PHP, never with sed.
+oer_subplugin_type_dir() {
+  local type="$1" src json dir
+  shift
+  for src in "$@"; do
+    json="$src/db/subplugins.json"
+    [ -r "$json" ] || continue
+    dir="$("${PHP_BIN:-php}" -r '
+      $d = json_decode((string) file_get_contents($argv[1]), true);
+      $p = is_array($d) ? ($d["plugintypes"] ?? []) : [];
+      if (is_array($p) && isset($p[$argv[2]]) && is_string($p[$argv[2]])) {
+          echo $p[$argv[2]];
+      }' "$json" "$type")" || continue
+    if [[ "$dir" =~ ^[a-z0-9_]+(/[a-z0-9_]+)*$ ]]; then
+      echo "$dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Sorts "dir<TAB>..." lines by the depth of dir, shallowest first, keeping the
+# input order among equals. Injection order: a parent (mod/vrroom) must be
+# written before anything that lives inside it (mod/vrroom/runtime/companion),
+# because writing the parent replaces its whole directory.
+oer_sort_by_depth() {
+  # Count in a copy: gsub() on $1 itself would rebuild $0 with spaces for tabs.
+  awk -F'\t' '{ d = $1; n = gsub("/", "/", d); print n "\t" $0 }' | sort -s -n -k1,1 | cut -f2-
+}
+
+# Copies a plugin's unpacked source into its directory under the webroot,
+# replacing whatever was there, except the subdirectories named after the target
+# (target-relative, e.g. "runtime/companion"): those are other plugins this run
+# also wants, sub-plugins shipped separately from their parent, and they must not
+# be deleted by re-injecting the parent. Anything else left inside the target by
+# an earlier run goes, which is how a de-configured sub-plugin of a configured
+# parent is removed.
+oer_inject_plugin() {
+  local src="$1" target="$2"
+  shift 2
+  local args=(-a --delete --exclude=.git) keep
+  # An empty source would make rsync copy "/" into the webroot, and an empty
+  # target would aim --delete at the current directory: refuse both outright.
+  if [ -z "$src" ] || [ -z "$target" ] || [ ! -d "$src" ] || [ "$src" = "/" ]; then
+    echo "ERROR: oer_inject_plugin: bad source '$src' or target '$target'" >&2
+    return 1
+  fi
+  for keep in "$@"; do
+    args+=("--exclude=/$keep/")
+  done
+  mkdir -p "$target"
+  rsync "${args[@]}" "$src/" "$target/"
+}
+
+# Prints the target-relative paths of the wanted directories (all arguments
+# after the first) that lie strictly inside the first, one per line.
+oer_nested_paths() {
+  local parent="$1" path
+  shift
+  for path in "$@"; do
+    case "$path" in
+      "$parent"/*) echo "${path#"$parent"/}" ;;
+    esac
+  done
 }
 
 # Emits the curl flag needed to fetch from an Exchange whose TLS certificate
