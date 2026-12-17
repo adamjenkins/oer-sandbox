@@ -458,3 +458,246 @@ oer_sweep_unconfigured_langpacks() {
 
   echo "$removed"
 }
+
+# --- Bundle specs and release tags -------------------------------------------
+# A BUNDLES entry names a Moodle version and, optionally, which commit of it to
+# build. Every spelling is normalised to the canonical branch name, because the
+# bundle directories, the manifests and the launch paths the Exchange uses are
+# all keyed on it (MOODLE_503_STABLE), and the Exchange maps that back to "5.3"
+# itself (playground.php branch_to_bundle()). Accepted:
+#   5.3  5.3:latest  5.3-latest  MOODLE_503_STABLE  MOODLE_503_STABLE:latest
+#        -> the newest final release tag of 5.3 (v5.3.2 on 2026-12-17)
+#   5.3:tip  MOODLE_503_STABLE:tip -> the branch head
+#   5.3:v5.3.1  MOODLE_503_STABLE:<any ref> -> that ref, pinned
+#   main:tip (main has no releases, so bare "main" is refused)
+# Building from release tags is the default so a weekly branch commit does not
+# rebuild anything; a new point release does, which is a real core change.
+#
+# Prints "<branch> <mode> <ref>" (mode latest|tip|pin; ref empty for latest) or
+# fails with a message naming the entry.
+oer_parse_bundle_spec() {
+  local spec="$1" head tail branch
+  head="${spec%%:*}"
+  tail=""
+  [ "$head" = "$spec" ] || tail="${spec#*:}"
+  if [[ "$head" =~ ^([0-9])\.([0-9]{1,2})(-latest)?$ ]]; then
+    branch="MOODLE_${BASH_REMATCH[1]}$(printf '%02d' "$((10#${BASH_REMATCH[2]}))")_STABLE"
+    if [ -n "${BASH_REMATCH[3]}" ] && [ -n "$tail" ]; then
+      echo "ERROR: BUNDLES entry '$spec': '-latest' cannot be combined with ':$tail'" >&2
+      return 1
+    fi
+  elif [[ "$head" =~ ^MOODLE_[0-9]{3}_STABLE$ ]] || [ "$head" = "main" ]; then
+    branch="$head"
+  else
+    echo "ERROR: BUNDLES entry '$spec' is not a Moodle version: use 5.3, 5.3:latest, 5.3:tip," >&2
+    echo "       5.3:<tag>, or the branch name MOODLE_503_STABLE[:latest|:tip|:<tag>]" >&2
+    return 1
+  fi
+  case "$tail" in
+    ''|latest)
+      if [ "$branch" = "main" ]; then
+        echo "ERROR: BUNDLES entry '$spec': main has no releases; use main:tip" >&2
+        return 1
+      fi
+      echo "$branch latest "
+      ;;
+    tip) echo "$branch tip $branch" ;;
+    *)
+      if ! [[ "$tail" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+        echo "ERROR: BUNDLES entry '$spec': '$tail' is not a git ref" >&2
+        return 1
+      fi
+      echo "$branch pin $tail"
+      ;;
+  esac
+}
+
+# Reads `git ls-remote --tags` output on stdin and prints the newest FINAL
+# release tag of series $1 ("5.3" -> v5.3.2): vX.Y.Z only, never -beta/-rcN,
+# compared numerically (v5.0.12 is newer than v5.0.9). Prints nothing if none.
+oer_pick_release_tag() {
+  local series="$1" x y
+  x="${series%%.*}"
+  y="${series#*.}"
+  awk '{ print $2 }' | sed -n "s#^refs/tags/\(v${x}\.${y}\.[0-9][0-9]*\)\$#\1#p" \
+    | sort -t. -k3,3n | tail -n 1
+}
+
+# Prints the newest final release tag for a canonical branch name, asking
+# GitHub. Fails loudly, never falls back to the branch tip: a silent fallback
+# would build a different Moodle than the one this run claims to build.
+oer_resolve_latest_release() {
+  local branch="$1" series out tag
+  if [[ "$branch" =~ ^MOODLE_([0-9])([0-9]{2})_STABLE$ ]]; then
+    series="${BASH_REMATCH[1]}.$((10#${BASH_REMATCH[2]}))"
+  else
+    echo "ERROR: cannot derive a Moodle series from '$branch'" >&2
+    return 1
+  fi
+  if ! out="$(git ls-remote --tags "${MOODLE_GIT_URL:-https://github.com/moodle/moodle.git}" "refs/tags/v${series}.*")"; then
+    echo "ERROR: could not list Moodle's release tags for $series (git ls-remote failed)." >&2
+    echo "       Not falling back to the branch tip. Check the network, or pin the" >&2
+    echo "       version explicitly in BUNDLES (e.g. $series:v${series}.0 or $series:tip)." >&2
+    return 1
+  fi
+  tag="$(printf '%s\n' "$out" | oer_pick_release_tag "$series")"
+  if [ -z "$tag" ]; then
+    echo "ERROR: Moodle $series has no final release tag yet (only betas/RCs, or none)." >&2
+    echo "       Use $series:tip for the branch head, or pin a tag." >&2
+    return 1
+  fi
+  echo "$tag"
+}
+
+# The allowlist's "5.3"-style series for a canonical branch name, or nothing.
+oer_branch_to_bundle() {
+  local branch="$1"
+  if [[ "$branch" =~ ^MOODLE_([0-9])([0-9]{2})_STABLE$ ]]; then
+    printf '%s.%s' "${BASH_REMATCH[1]}" "$((10#${BASH_REMATCH[2]}))"
+  fi
+}
+
+# --- Download caches -----------------------------------------------------------
+oer_sha256() {
+  sha256sum "$1" | cut -d' ' -f1
+}
+
+# Prints the path of a verified copy of the file at URL whose sha256 must be
+# SHA, from the cache directory $3, downloading only when the cache has no
+# such file. Keyed by the checksum the config carries, so an unchanged plugin
+# is never fetched again and a changed one can never be served stale.
+oer_fetch_verified() {
+  local url="$1" sha="$2" cache="$3" dest part actual
+  if ! [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: '$sha' is not a sha256 checksum" >&2
+    return 1
+  fi
+  mkdir -p "$cache"
+  dest="$cache/$sha.zip"
+  if [ -f "$dest" ] && [ "$(oer_sha256 "$dest")" = "$sha" ]; then
+    echo "   cached: $dest" >&2
+    echo "$dest"
+    return 0
+  fi
+  part="$dest.part.$$"
+  rm -f "$part"
+  # Unquoted on purpose: the helper prints either "-k" or nothing.
+  # shellcheck disable=SC2046
+  if ! curl -fL $(oer_curl_tls_flag) "$url" -o "$part"; then
+    rm -f "$part"
+    echo "ERROR: download failed: $url" >&2
+    return 1
+  fi
+  actual="$(oer_sha256 "$part")"
+  if [ "$actual" != "$sha" ]; then
+    rm -f "$part"
+    echo "ERROR: sha256 mismatch for $url - refusing to use an unverified file" >&2
+    echo "       expected: $sha" >&2
+    echo "       actual:   $actual" >&2
+    return 1
+  fi
+  mv "$part" "$dest"
+  echo "sha256 verified: $actual" >&2
+  echo "$dest"
+}
+
+# Brings DEST up to date with URL, re-downloading only when the server says
+# the file changed since DEST's timestamp (curl -z, -R keeps the server's).
+oer_fetch_revalidated() {
+  local url="$1" dest="$2" part
+  mkdir -p "$(dirname "$dest")"
+  part="$dest.part.$$"
+  rm -f "$part"
+  if [ -f "$dest" ]; then
+    # With a copy on disk, a failed revalidation is not fatal: the copy is
+    # what the last bake used, and its sha256 is still an input, so the
+    # build stays consistent with it.
+    if ! curl -fsSL -R -z "$dest" "$url" -o "$part"; then
+      rm -f "$part"
+      echo "WARNING: could not revalidate $url - using the cached copy" >&2
+      return 0
+    fi
+  else
+    curl -fL -R "$url" -o "$part" || { rm -f "$part"; return 1; }
+  fi
+  if [ -s "$part" ]; then
+    mv "$part" "$dest"
+    echo "   downloaded: $url" >&2
+  else
+    rm -f "$part"
+    echo "   unchanged since last download: $url" >&2
+  fi
+}
+
+# --- Incremental bake decision --------------------------------------------------
+# Decides how to bake a branch by comparing this run's inputs with the state
+# the last successful bake of the branch recorded in $1 (a directory holding
+# base-inputs.txt, plugins.txt, fingerprint and the snapshot seed). $2 is this
+# run's base-inputs file ("key=value" lines: Moodle commit, playground,
+# scripts, langpacks, settings - everything but the plugins), $3 its plugins
+# file ("<dir> <type> <name> <sha256>" lines, sorted). $4 is 1 if the artifacts
+# the last bake shipped are still exactly as it left them.
+#
+# Prints "<mode>\t<reason>", mode one of:
+#   skip        nothing changed and the shipped artifacts are intact
+#   repack      nothing changed but the artifacts were replaced since: re-pack
+#               from the saved snapshot, no install
+#   incremental only plugins were added or updated: upgrade the saved snapshot
+#   full        anything else - first run, a core/playground/script/langpack/
+#               setting change, or a plugin removed or moved
+oer_bake_decide() {
+  local prev="$1" base="$2" plugins="$3" intact="$4"
+  if [ "${OER_FORCE:-0}" = "1" ]; then
+    printf 'full\t--force\n'
+    return 0
+  fi
+  if [ ! -f "$prev/fingerprint" ] || [ ! -f "$prev/base-inputs.txt" ] || [ ! -f "$prev/plugins.txt" ]; then
+    printf 'full\tno earlier bake of this branch is recorded\n'
+    return 0
+  fi
+  if ! cmp -s "$prev/base-inputs.txt" "$base"; then
+    local changed
+    changed="$(diff <(sort "$prev/base-inputs.txt") <(sort "$base") | sed -n 's/^[<>] \([^=]*\)=.*/\1/p' | sort -u | tr '\n' ' ')"
+    printf 'full\tchanged: %s\n' "${changed% }"
+    return 0
+  fi
+  if cmp -s "$prev/plugins.txt" "$plugins"; then
+    if [ "$intact" = "1" ]; then
+      printf 'skip\tno input changed\n'
+    else
+      printf 'repack\tno input changed, but the shipped bundle was replaced since the last bake\n'
+    fi
+    return 0
+  fi
+  local dir type name sha
+  declare -A old=()
+  while read -r dir type name sha; do
+    [ -n "$dir" ] && old[$dir]="$type $name $sha"
+  done <"$prev/plugins.txt"
+  local added="" updated=""
+  declare -A seen=()
+  while read -r dir type name sha; do
+    [ -n "$dir" ] || continue
+    seen[$dir]=1
+    if [ -z "${old[$dir]:-}" ]; then
+      added="$added $type:$name"
+    elif [ "${old[$dir]}" != "$type $name $sha" ]; then
+      if [ "${old[$dir]% *}" != "$type $name" ]; then
+        printf 'full\t%s changed which plugin it holds\n' "$dir"
+        return 0
+      fi
+      updated="$updated $type:$name"
+    fi
+  done <"$plugins"
+  for dir in "${!old[@]}"; do
+    if [ -z "${seen[$dir]:-}" ]; then
+      printf 'full\tplugin removed: %s\n' "${old[$dir]% *}"
+      return 0
+    fi
+  done
+  if [ ! -f "$prev/install.sq3" ] || [ ! -f "$prev/localcache.zip" ]; then
+    printf 'full\tthe saved snapshot of the last bake is missing\n'
+    return 0
+  fi
+  printf 'incremental\t%s\n' "$(echo "${added:+added:$added}${added:+${updated:+; }}${updated:+updated:$updated}" | sed 's/^ //')"
+}

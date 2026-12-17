@@ -617,7 +617,7 @@ run_bake() {
     export PLUGIN_ZIP_vrroomruntime_companion_5_3="file://$SUBTMP/companion.zip"
     export PLUGIN_SHA256_vrroomruntime_companion_5_3="${ZIPSHA[companion]}"
     for kv in "$@"; do export "${kv?}"; done
-    "$SCRIPT_DIR/bake.sh" MOODLE_503_STABLE )
+    OER_BAKE_STOP_AFTER_INJECT=1 "$SCRIPT_DIR/bake.sh" MOODLE_503_STABLE )
 }
 VR="$M53/public/mod/vrroom"
 
@@ -691,6 +691,100 @@ for f in runtime/companion/version.php runtime/builtin/version.php; do
     && echo "ok   - build-bundle-with-plugins: mod/vrroom/$f" \
     || { echo "FAIL - build-bundle-with-plugins: mod/vrroom/$f is missing" >&2; FAILED=1; }
 done
+
+# --- BUNDLES spellings and release tags ----------------------------------------
+# The owner types these into the Exchange (2026-12-17): "5.3 latest, 5.2
+# latest, 5.1 latest ... or 5.0". Every spelling must land on the canonical
+# branch name that the bundle paths, manifests and launch URLs are keyed on.
+parse() { ( source "$SCRIPT_DIR/common.sh"; oer_parse_bundle_spec "$1" ) 2>/dev/null; }
+check "5.3 is the newest release of 5.3" "MOODLE_503_STABLE latest " "$(parse 5.3)"
+check "5.3:latest" "MOODLE_503_STABLE latest " "$(parse 5.3:latest)"
+check "5.3-latest" "MOODLE_503_STABLE latest " "$(parse 5.3-latest)"
+check "5.0 keeps its zero" "MOODLE_500_STABLE latest " "$(parse 5.0)"
+check "5.1" "MOODLE_501_STABLE latest " "$(parse 5.1)"
+check "branch name means latest too" "MOODLE_502_STABLE latest " "$(parse MOODLE_502_STABLE)"
+check "5.3:tip is the branch head" "MOODLE_503_STABLE tip MOODLE_503_STABLE" "$(parse 5.3:tip)"
+check "5.3:v5.3.1 pins" "MOODLE_503_STABLE pin v5.3.1" "$(parse 5.3:v5.3.1)"
+check "branch:ref pins as before" "MOODLE_502_STABLE pin v5.2.0" "$(parse MOODLE_502_STABLE:v5.2.0)"
+check "main:tip" "main tip main" "$(parse main:tip)"
+for bad in 5 53 v5.3 5.3.2 latest MOODLE_53_STABLE 5.3-latest:tip main "5.3:bad ref" 5.3:-x; do
+  ( source "$SCRIPT_DIR/common.sh"; oer_parse_bundle_spec "$bad" ) >"$TMP/out" 2>&1
+  if [ $? -ne 0 ] && grep -q "ERROR" "$TMP/out"; then
+    echo "ok   - BUNDLES entry '$bad' is refused"
+  else
+    echo "FAIL - BUNDLES entry '$bad' was accepted: $(cat "$TMP/out")" >&2
+    FAILED=1
+  fi
+done
+
+LSREMOTE='aaa	refs/tags/v5.0.9
+aab	refs/tags/v5.0.9^{}
+bbb	refs/tags/v5.0.12
+bbc	refs/tags/v5.0.12^{}
+ccc	refs/tags/v5.0.13-rc1
+ccd	refs/tags/v5.0.13-rc1^{}
+ddd	refs/tags/v5.0.2
+eee	refs/tags/v5.10.0'
+check "newest final release, compared numerically" "v5.0.12" \
+  "$( source "$SCRIPT_DIR/common.sh"; printf '%s\n' "$LSREMOTE" | oer_pick_release_tag 5.0 )"
+check "no final release prints nothing" "" \
+  "$( source "$SCRIPT_DIR/common.sh"; printf 'x\trefs/tags/v5.4.0-beta\n' | oer_pick_release_tag 5.4 )"
+
+# --- Download cache --------------------------------------------------------------
+# A plugin ZIP is fetched once per sha256; an unchanged plugin is not fetched
+# again, and a file whose checksum does not match is never cached or used.
+DLC="$TMP/dlcache"
+printf 'zip-bytes\n' >"$TMP/p.zip"
+PSHA=$(sha256sum "$TMP/p.zip" | cut -d' ' -f1)
+GOT=$( source "$SCRIPT_DIR/common.sh"; oer_fetch_verified "file://$TMP/p.zip" "$PSHA" "$DLC" 2>/dev/null )
+check "first fetch lands in the cache" "$DLC/$PSHA.zip" "$GOT"
+mv "$TMP/p.zip" "$TMP/p-moved.zip"
+GOT=$( source "$SCRIPT_DIR/common.sh"; oer_fetch_verified "file://$TMP/p.zip" "$PSHA" "$DLC" 2>/dev/null )
+check "second fetch is served from the cache (source gone)" "$DLC/$PSHA.zip" "$GOT"
+( source "$SCRIPT_DIR/common.sh"
+  oer_fetch_verified "file://$TMP/p-moved.zip" "$(printf '0%.0s' {1..64})" "$DLC" ) >/dev/null 2>&1
+check "checksum mismatch is refused" "1" "$?"
+[ ! -e "$DLC/$(printf '0%.0s' {1..64}).zip" ] \
+  && echo "ok   - a mismatching download is not cached" \
+  || { echo "FAIL - a mismatching download was cached" >&2; FAILED=1; }
+
+# --- Incremental bake decision ---------------------------------------------------
+# The owner's case (2026-12-17): "allow this one additional plugin ... I want
+# that one additional plugin to be installed and baked into the thing, but
+# everything else is the same." Anything that cannot be applied that way must
+# be a full rebuild, never a guess.
+ST="$TMP/state"
+NEW="$TMP/new"
+mkdir -p "$ST" "$NEW"
+printf 'moodle_commit=c1\nsettings=s1\n' >"$ST/base-inputs.txt"
+printf 'mod/a mod a 1111\n' >"$ST/plugins.txt"
+echo fp >"$ST/fingerprint"
+: >"$ST/install.sq3"
+: >"$ST/localcache.zip"
+decide() {
+  ( source "$SCRIPT_DIR/common.sh"; oer_bake_decide "$1" "$NEW/base-inputs.txt" "$NEW/plugins.txt" "${2:-1}" ) | cut -f1
+}
+cp "$ST/base-inputs.txt" "$ST/plugins.txt" "$NEW/"
+check "nothing changed: skip" "skip" "$(decide "$ST")"
+check "nothing changed but the bundle was replaced: repack" "repack" "$(decide "$ST" 0)"
+check "no earlier bake: full" "full" "$(decide "$TMP/no-such-state")"
+check "--force: full" "full" "$( OER_FORCE=1 decide "$ST" )"
+printf 'mod/a mod a 1111\nmod/b mod b 2222\n' >"$NEW/plugins.txt"
+check "one plugin added: incremental" "incremental" "$(decide "$ST")"
+printf 'mod/a mod a 9999\n' >"$NEW/plugins.txt"
+check "one plugin updated: incremental" "incremental" "$(decide "$ST")"
+printf '' >"$NEW/plugins.txt"
+check "a plugin removed: full" "full" "$(decide "$ST")"
+printf 'mod/a mod z 1111\n' >"$NEW/plugins.txt"
+check "a directory now holding another plugin: full" "full" "$(decide "$ST")"
+printf 'mod/a mod a 1111\nmod/b mod b 2222\n' >"$NEW/plugins.txt"
+printf 'moodle_commit=c2\nsettings=s1\n' >"$NEW/base-inputs.txt"
+check "a new Moodle commit with a plugin added: full" "full" "$(decide "$ST")"
+REASON=$( source "$SCRIPT_DIR/common.sh"; oer_bake_decide "$ST" "$NEW/base-inputs.txt" "$NEW/plugins.txt" 1 | cut -f2 )
+check "the reason names what changed" "changed: moodle_commit" "$REASON"
+cp "$ST/base-inputs.txt" "$NEW/"
+rm "$ST/install.sq3"
+check "the saved snapshot is gone: full" "full" "$(decide "$ST")"
 
 # --- bake-settings.php -------------------------------------------------------
 # What it writes into the snapshot has to be a state Moodle actually uses.

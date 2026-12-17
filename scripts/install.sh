@@ -12,6 +12,15 @@
 #   scripts/install.sh --install-nginx  # also write the nginx snippet to
 #                                       # /etc/nginx/snippets/ (still needs a
 #                                       # manual include in the vhost)
+#   scripts/install.sh --force          # rebuild everything, ignoring what
+#                                       # earlier runs recorded
+#
+# Re-runs only do what changed: the service worker is rebuilt only when the
+# playground or its patches changed, and with --config each branch is skipped,
+# upgraded incrementally (plugins added/updated) or rebuilt in full, as
+# bake.sh decides and reports. BUNDLES entries (5.3, 5.3:tip, 5.3:v5.3.1,
+# MOODLE_503_STABLE, ...) are resolved to a git ref first: by default the
+# newest final release, so weekly branch commits rebuild nothing.
 #
 # All paths/versions are environment-overridable — see scripts/common.sh.
 set -euo pipefail
@@ -44,6 +53,7 @@ trap on_exit EXIT
 CLONE_ONLY=0
 BUILD_ONLY=0
 INSTALL_NGINX=0
+OER_FORCE="${OER_FORCE:-0}"
 OER_CONFIG_FILE=""
 # A while/shift loop, not a plain `for arg in "$@"`: --config takes a value
 # argument, which a for-in loop has no way to consume alongside its flag.
@@ -52,6 +62,7 @@ while [ $# -gt 0 ]; do
     --clone-only) CLONE_ONLY=1; shift ;;
     --build-only) BUILD_ONLY=1; shift ;;
     --install-nginx) INSTALL_NGINX=1; shift ;;
+    --force) OER_FORCE=1; shift ;;
     --config)
       if [ $# -lt 2 ]; then
         echo "ERROR: --config requires a file argument" >&2
@@ -77,6 +88,29 @@ if [ -n "$OER_CONFIG_FILE" ]; then
   # replaced when the file sets it — no extra logic needed here for that.
   oer_load_config "$OER_CONFIG_FILE"
   echo "Config stamp: $OER_CONFIG_STAMP"
+fi
+export OER_FORCE
+
+# Every BUNDLES entry is parsed before anything is installed or built, so a
+# typo fails the run at once with the entry named (common.sh
+# oer_parse_bundle_spec has the accepted spellings).
+PARSED_BUNDLES=()
+SEEN_BRANCHES=" "
+for bundle_spec in $BUNDLES; do
+  parsed="$(oer_parse_bundle_spec "$bundle_spec")"
+  read -r p_branch _ _ <<<"$parsed"
+  case "$SEEN_BRANCHES" in
+    *" $p_branch "*)
+      echo "ERROR: BUNDLES names $p_branch twice (entry '$bundle_spec')" >&2
+      exit 1
+      ;;
+  esac
+  SEEN_BRANCHES="$SEEN_BRANCHES$p_branch "
+  PARSED_BUNDLES+=("$parsed")
+done
+if [ "${#PARSED_BUNDLES[@]}" -eq 0 ]; then
+  echo "ERROR: BUNDLES is empty - name at least one Moodle version (e.g. BUNDLES=5.3)" >&2
+  exit 1
 fi
 
 # Installs missing prerequisite software. Idempotent: every package is
@@ -156,6 +190,24 @@ if ! php_has_sqlite3; then
   fi
 fi
 
+# Resolve each bundle to the git ref that will be built, before any long
+# work. "latest" asks GitHub for the newest final release tag and fails the
+# run if it cannot: never a silent fallback to the branch tip.
+echo "== Resolving Moodle versions =="
+RESOLVED_BUNDLES=()
+for parsed in "${PARSED_BUNDLES[@]}"; do
+  read -r p_branch p_mode p_ref <<<"$parsed"
+  case "$p_mode" in
+    latest)
+      p_ref="$(oer_resolve_latest_release "$p_branch")"
+      echo "$p_branch -> $p_ref (newest final release)"
+      ;;
+    tip) echo "$p_branch -> branch head ($p_ref)" ;;
+    pin) echo "$p_branch -> $p_ref (pinned)" ;;
+  esac
+  RESOLVED_BUNDLES+=("$p_branch $p_ref")
+done
+
 echo "== Cloning Moodle Playground =="
 if [ ! -d "$PLAYGROUND_DIR/.git" ]; then
   git clone "$PLAYGROUND_REPO" "$PLAYGROUND_DIR"
@@ -208,36 +260,55 @@ if [ -r /proc/meminfo ]; then
   fi
 fi
 
-echo "== Building the service worker and shell =="
 # npm run bundle is called directly rather than through the playground
 # Makefile: its check-php target insists on PHP 8.3, which is CI parity
 # only, not a real constraint (8.4 builds fine).
-(cd "$PLAYGROUND_DIR" && npm install && npm run build:version && npm run build-worker)
+#
+# The worker and shell depend only on the playground's commit, the patches
+# applied above and Node, so they are rebuilt only when one of those changed
+# (or with --force) and their outputs exist. npm's own lockfile rewrite is not
+# an input; it is restored before patching above.
+WORKER_STAMP="$PLAYGROUND_DIR/.cache/oer-worker.stamp"
+WORKER_KEY="$(printf '%s\n%s\n%s\n' \
+  "$(git -C "$PLAYGROUND_DIR" rev-parse HEAD)" \
+  "$(git -C "$PLAYGROUND_DIR" diff HEAD -- . ':(exclude)package-lock.json' | sha256sum | cut -d' ' -f1)" \
+  "$(node --version)" | sha256sum | cut -d' ' -f1)"
+if [ "$OER_FORCE" != "1" ] && [ -f "$WORKER_STAMP" ] && [ "$(cat "$WORKER_STAMP")" = "$WORKER_KEY" ] \
+  && [ -f "$PLAYGROUND_DIR/sw.bundle.js" ] && [ -d "$PLAYGROUND_DIR/dist" ] && [ -d "$PLAYGROUND_DIR/node_modules" ] \
+  && [ -f "$PLAYGROUND_DIR/assets/build-version.json" ]; then
+  echo "== Service worker and shell: unchanged since the last build, skipped =="
+else
+  echo "== Building the service worker and shell =="
+  rm -f "$WORKER_STAMP"
+  (cd "$PLAYGROUND_DIR" && npm install && npm run build:version && npm run build-worker)
+  mkdir -p "$(dirname "$WORKER_STAMP")"
+  echo "$WORKER_KEY" >"$WORKER_STAMP"
+fi
 
-for spec in $BUNDLES; do
-  branch="${spec%%:*}"
-  ref="${spec#*:}"
-  if [ "$ref" = "$spec" ]; then
-    ref=""
-  fi
+OER_BAKE_REPORT="$(mktemp)"
+export OER_BAKE_REPORT
+print_bake_report() {
+  echo "== Per-branch result =="
+  cat "$OER_BAKE_REPORT"
+  rm -f "$OER_BAKE_REPORT"
+}
+for resolved in "${RESOLVED_BUNDLES[@]}"; do
+  read -r branch ref <<<"$resolved"
   if [ -n "$OER_CONFIG_FILE" ]; then
-    echo "== Baking configuration into $branch =="
-    # Forward the SAME GIT_REF pin the build below will use (if any), not
-    # just the branch tip: when bake.sh bakes settings, it computes its
-    # SNAPSHOT_FINGERPRINT from this checkout's current commit, and that
-    # fingerprint must land on exactly what build-moodle-bundle.sh computes
-    # after its OWN fetch a few lines down — otherwise the cache-hit this
-    # whole mechanism depends on silently misses and the baked settings are
-    # lost with no error (the discovery doc's documented hazard). Verified
-    # this actually matters here, not just in theory: a pinned
-    # MOODLE_502_STABLE (the pre-2026-08 default pinned v5.2.0) resolves to
-    # a different commit than the branch tip (dd25b827... vs 6b079e6d0...)
-    # on this same checkout.
-    env ${ref:+GIT_REF="$ref"} "$SCRIPT_DIR/bake.sh" "$branch"
+    # bake.sh fetches the source at this ref, decides skip / incremental /
+    # full against what the last bake of this branch recorded, and builds the
+    # bundle itself. One ref for the fetch, the snapshot and the bundle build,
+    # so the bundle build's snapshot-cache fingerprint is the one bake.sh
+    # placed its snapshot under (bake.sh checks the bundle carries it).
+    echo "== Baking configuration into $branch ($ref) =="
+    env GIT_REF="$ref" "$SCRIPT_DIR/bake.sh" "$branch"
+  else
+    echo "== Building bundle: $branch ($ref) =="
+    (cd "$PLAYGROUND_DIR" && env BRANCH="$branch" PHP_BIN="$PHP_BIN" GIT_REF="$ref" npm run bundle)
+    echo "$branch ($ref): built (no --config, nothing baked)" >>"$OER_BAKE_REPORT"
   fi
-  echo "== Building bundle: $branch${ref:+ (pinned to $ref)} =="
-  (cd "$PLAYGROUND_DIR" && env BRANCH="$branch" PHP_BIN="$PHP_BIN" ${ref:+GIT_REF="$ref"} npm run bundle)
 done
+print_bake_report
 
 if [ "$BUILD_ONLY" -eq 1 ]; then
   echo "== Build complete. NOT deployed (--build-only) — run scripts/deploy.sh next. =="
@@ -255,7 +326,7 @@ if [ -n "$OER_CONFIG_FILE" ]; then
   # that one belongs to the playground's own build, and overloading it
   # would couple this contract to upstream's.
   STAMP_JSON=$(printf '{"stamp":"%s","built":%s,"bundles":"%s","langpacks":"%s"}' \
-    "$OER_CONFIG_STAMP" "$(date +%s)" "$BUNDLES" "${LANGPACKS:-}")
+    "$OER_CONFIG_STAMP" "$(date +%s)" "${RESOLVED_BUNDLES[*]}" "${LANGPACKS:-}")
   echo "$STAMP_JSON" | $SUDO tee "$DEPLOY_TARGET/assets/oer-bundle-stamp.json" >/dev/null
   [ -n "$WEB_OWNER" ] && $SUDO chown "$WEB_OWNER" "$DEPLOY_TARGET/assets/oer-bundle-stamp.json"
   echo "== Wrote $DEPLOY_TARGET/assets/oer-bundle-stamp.json (stamp $OER_CONFIG_STAMP) =="
